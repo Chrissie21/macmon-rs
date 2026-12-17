@@ -1,0 +1,911 @@
+use crate::telemetry::types::{
+    CPUMetrics, GPUMetrics, GPUVendor, MemoryMetrics, MemoryPressureLevel, PowerMetrics,
+    ProcessInfo, RingBuffer, SensorMetrics, SystemSnapshot,
+};
+use crate::tui::{theme::PALETTE, widgets::Meter};
+use ratatui::{
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Modifier, Style, Stylize},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Cell, Paragraph, Row, Table},
+    Frame,
+};
+
+// Each Braille cell holds four independently visible horizontal pairs.
+const HISTORY_LEVELS: [&str; 4] = ["⣀", "⣤", "⣶", "⣿"];
+static USE_COLOR: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()));
+
+pub struct Dashboard {
+    cpu_history: RingBuffer<f64>,
+    radeon_history: RingBuffer<Option<f64>>,
+    intel_history: RingBuffer<Option<f64>>,
+    severe_thermal_samples: usize,
+}
+
+impl Dashboard {
+    pub fn new() -> Self {
+        Self {
+            cpu_history: RingBuffer::new(120),
+            radeon_history: RingBuffer::new(120),
+            intel_history: RingBuffer::new(120),
+            severe_thermal_samples: 0,
+        }
+    }
+
+    pub fn update_history(&mut self, snapshot: &SystemSnapshot) {
+        self.cpu_history.push(snapshot.cpu.aggregate_usage);
+        let load = |vendor| {
+            snapshot
+                .gpus
+                .iter()
+                .find(|gpu| gpu.vendor == vendor)
+                .and_then(|gpu| gpu.utilization_percent)
+        };
+        self.radeon_history.push(load(GPUVendor::AMD));
+        self.intel_history.push(load(GPUVendor::Intel));
+        if snapshot.cpu.is_throttled && snapshot.cpu.thermal_speed_limit < 75 {
+            self.severe_thermal_samples = self.severe_thermal_samples.saturating_add(1);
+        } else {
+            self.severe_thermal_samples = 0;
+        }
+    }
+
+    pub fn reset_history(&mut self) {
+        self.cpu_history = RingBuffer::new(self.cpu_history.capacity());
+        self.radeon_history = RingBuffer::new(self.radeon_history.capacity());
+        self.intel_history = RingBuffer::new(self.intel_history.capacity());
+    }
+
+    pub fn render(&self, frame: &mut Frame, snapshot: &SystemSnapshot, process_offset: usize) {
+        let area = frame.area();
+        frame.render_widget(
+            Block::default().style(Style::default().fg(PALETTE.text).bg(PALETTE.background)),
+            area,
+        );
+        if area.width < 76 || area.height < 24 {
+            frame.render_widget(
+                Paragraph::new("Resize to at least 76 × 24 · q Quit").fg(PALETTE.muted),
+                area,
+            );
+            return;
+        }
+        let [header, hardware, power, processes, footer] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Fill(1),
+            Constraint::Length(4),
+            Constraint::Length(Self::process_height(area.height)),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+
+        frame.render_widget(
+            Line::from(vec![
+                Span::styled(
+                    " MACMON ",
+                    Style::default()
+                        .fg(PALETTE.background)
+                        .bg(PALETTE.cpu)
+                        .bold(),
+                ),
+                Span::styled(
+                    format!(
+                        "  System monitor   ·   Up {}",
+                        uptime(snapshot.uptime_seconds)
+                    ),
+                    Style::default().fg(PALETTE.muted),
+                ),
+            ]),
+            header,
+        );
+
+        let [system, graphics] =
+            Layout::horizontal([Constraint::Percentage(43), Constraint::Fill(1)]).areas(hardware);
+        let cpu_height = hardware
+            .height
+            .saturating_sub(match hardware.height {
+                25.. => 10,
+                22.. => 8,
+                _ => 6,
+            })
+            .min(17);
+        let [cpu, ram] =
+            Layout::vertical([Constraint::Length(cpu_height), Constraint::Fill(1)]).areas(system);
+        self.render_cpu(frame, &snapshot.cpu, &snapshot.sensors, cpu);
+        Self::render_ram(frame, &snapshot.memory, ram);
+        self.render_gpus(frame, &snapshot.gpus, &snapshot.sensors, graphics);
+        self.render_power(
+            frame,
+            &snapshot.power,
+            &snapshot.cpu,
+            &snapshot.sensors,
+            power,
+        );
+
+        let [cpu_processes, ram_processes] =
+            Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(processes);
+        Self::render_processes(
+            frame,
+            &snapshot.top_cpu_processes,
+            process_offset,
+            true,
+            cpu_processes,
+        );
+        Self::render_processes(
+            frame,
+            &snapshot.top_mem_processes,
+            process_offset,
+            false,
+            ram_processes,
+        );
+        frame.render_widget(
+            Paragraph::new(
+                " ↑↓ Scroll processes   PgUp/Dn First/last   r Reset history   h Help   q Quit",
+            )
+            .fg(PALETTE.muted),
+            footer,
+        );
+    }
+
+    fn process_height(height: u16) -> u16 {
+        if height >= 30 {
+            7
+        } else {
+            5
+        }
+    }
+
+    pub fn process_rows(height: u16) -> usize {
+        usize::from(Self::process_height(height) - 3)
+    }
+
+    fn render_cpu(&self, frame: &mut Frame, cpu: &CPUMetrics, sensors: &SensorMetrics, area: Rect) {
+        let cores = cpu
+            .physical_cores
+            .map(|count| count.to_string())
+            .unwrap_or_else(|| "N/A".into());
+        let title = format!(
+            " CPU · {cores}C / {}T · Die {} ",
+            cpu.cores.len(),
+            temperature(sensors.cpu_die)
+        );
+        let inner = draw_panel(frame, area, title, PALETTE.cpu);
+        if cpu.cores.is_empty() {
+            frame.render_widget(
+                Paragraph::new("Waiting for CPU data").fg(PALETTE.muted),
+                inner,
+            );
+            return;
+        }
+        let thread_count = u16::try_from(cpu.cores.len()).unwrap_or(u16::MAX);
+        if inner.height < thread_count.saturating_add(2) {
+            let [meter, threads, history] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Fill(1),
+                Constraint::Length(u16::from(inner.height >= 3)),
+            ])
+            .areas(inner);
+            draw_meter(
+                frame,
+                meter,
+                Some(cpu.aggregate_usage),
+                format!("{:.1}% CPU busy", cpu.aggregate_usage),
+                PALETTE.cpu,
+            );
+            let bar_width = usize::from(threads.width.saturating_sub(2) / 2).saturating_sub(11);
+            let lines: Vec<_> = cpu
+                .cores
+                .chunks(2)
+                .map(|pair| {
+                    let mut cells = Vec::new();
+                    for (index, thread) in pair.iter().enumerate() {
+                        if index > 0 {
+                            cells.push(Span::raw("  "));
+                        }
+                        cells.push(Span::raw(format!(
+                            "T{:<2} {:>5.1}%",
+                            thread.index, thread.usage_percent
+                        )));
+                        cells.extend(thread_bar(thread.usage_percent, bar_width));
+                    }
+                    Line::from(cells)
+                })
+                .collect();
+            frame.render_widget(Paragraph::new(lines).fg(PALETTE.text), threads);
+            draw_inline_history(frame, history, "CPU history ", &self.cpu_history, |p| {
+                Some(*p)
+            });
+            return;
+        }
+        let extra = inner.height - thread_count - 1;
+        let [meter, summary, headings, rows, history] = Layout::vertical([
+            Constraint::Length(match extra {
+                5.. => 3,
+                4 => 2,
+                _ => 1,
+            }),
+            Constraint::Length(u16::from(extra >= 3)),
+            Constraint::Length(u16::from(extra >= 2)),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+        draw_meter(
+            frame,
+            meter,
+            Some(cpu.aggregate_usage),
+            format!("{:.1}% busy", cpu.aggregate_usage),
+            PALETTE.cpu,
+        );
+
+        let base = cpu
+            .base_frequency_mhz
+            .map(|mhz| format!("{:.2} GHz base", f64::from(mhz) / 1000.0))
+            .unwrap_or_else(|| "Base clock N/A".into());
+        let summary_text = if inner.width >= 45 {
+            format!(
+                "{base}   U {:.1}%   S {:.1}%   I {:.1}%",
+                cpu.aggregate_user, cpu.aggregate_system, cpu.aggregate_idle
+            )
+        } else {
+            format!(
+                "{base} U{:.0} S{:.0} I{:.0}%",
+                cpu.aggregate_user, cpu.aggregate_system, cpu.aggregate_idle
+            )
+        };
+        frame.render_widget(Paragraph::new(summary_text).fg(PALETTE.text), summary);
+
+        let bar_width = usize::from(inner.width.saturating_sub(30));
+        let heading = format!(
+            "{:<4} {:>6} {:>5} {:>5} {:>5}",
+            "CPU", "Busy%", "User", "Sys", "Idle"
+        );
+        frame.render_widget(Paragraph::new(heading).fg(PALETTE.muted), headings);
+        let lines: Vec<_> = cpu
+            .cores
+            .iter()
+            .take(usize::from(rows.height))
+            .map(|thread| {
+                let mut cells = vec![
+                    Span::raw(format!("{:<4} ", format!("T{}", thread.index))),
+                    Span::styled(
+                        format!("{:>5.1}%", thread.usage_percent),
+                        Style::default().fg(PALETTE.cpu),
+                    ),
+                    Span::raw(format!(
+                        " {:>5.1} {:>5.1} {:>5.1}",
+                        thread.user_percent, thread.system_percent, thread.idle_percent
+                    )),
+                ];
+                cells.extend(thread_bar(thread.usage_percent, bar_width));
+                Line::from(cells)
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines).fg(PALETTE.text), rows);
+
+        draw_inline_history(frame, history, "CPU history ", &self.cpu_history, |p| {
+            Some(*p)
+        });
+    }
+
+    fn render_ram(frame: &mut Frame, ram: &MemoryMetrics, area: Rect) {
+        let inner = draw_panel(frame, area, " RAM ", PALETTE.memory);
+        if ram.total_bytes == 0 {
+            frame.render_widget(
+                Paragraph::new("Waiting for memory data").fg(PALETTE.muted),
+                inner,
+            );
+            return;
+        }
+        let pressure = match ram.pressure_level {
+            Some(MemoryPressureLevel::Normal) => "Normal",
+            Some(MemoryPressureLevel::Warning) => "Warning",
+            Some(MemoryPressureLevel::Critical) => "Critical",
+            None => "N/A",
+        };
+        let color = match ram.pressure_level {
+            Some(MemoryPressureLevel::Warning) => PALETTE.gpu,
+            Some(MemoryPressureLevel::Critical) => PALETTE.critical,
+            _ => PALETTE.memory,
+        };
+        let [meter, stats] = Layout::vertical([
+            Constraint::Length(if inner.height >= 8 { 3 } else { 1 }),
+            Constraint::Fill(1),
+        ])
+        .areas(inner);
+        let percent = ratio_percent(ram.used_bytes, ram.total_bytes);
+        draw_meter(
+            frame,
+            meter,
+            percent,
+            format!("{} / {}", bytes(ram.used_bytes), bytes(ram.total_bytes)),
+            color,
+        );
+
+        let lines = vec![
+            Line::from(format!(
+                "{}{pressure} · Swap {}/{}",
+                if stats.width >= 46 { "Pressure " } else { "" },
+                optional_bytes(ram.swap_used_bytes),
+                optional_bytes(ram.swap_total_bytes)
+            )),
+            Line::from(format!(
+                "Swap in {}   out {}",
+                rate(ram.swap_in_bytes_per_second),
+                rate(ram.swap_out_bytes_per_second)
+            )),
+            Line::from(format!(
+                "App {}   Wired {}   Comp {}",
+                bytes(ram.app_bytes),
+                bytes(ram.wired_bytes),
+                bytes(ram.compressed_bytes)
+            )),
+            Line::from(format!(
+                "Cache {}   Free {}",
+                bytes(ram.cached_bytes),
+                bytes(ram.free_bytes)
+            )),
+            Line::from(format!(
+                "Active {}   Inactive {}",
+                bytes(ram.active_bytes),
+                bytes(ram.inactive_bytes)
+            )),
+        ];
+        frame.render_widget(Paragraph::new(lines).fg(PALETTE.text), stats);
+    }
+
+    fn render_gpus(
+        &self,
+        frame: &mut Frame,
+        gpus: &[GPUMetrics],
+        sensors: &SensorMetrics,
+        area: Rect,
+    ) {
+        let dedicated = gpus.iter().find(|gpu| gpu.vendor == GPUVendor::AMD);
+        let integrated = gpus.iter().find(|gpu| gpu.vendor == GPUVendor::Intel);
+        let [top, bottom] =
+            Layout::vertical([Constraint::Percentage(62), Constraint::Fill(1)]).areas(area);
+        self.render_gpu(frame, dedicated, sensors, true, top);
+        self.render_gpu(frame, integrated, sensors, false, bottom);
+    }
+
+    fn render_gpu(
+        &self,
+        frame: &mut Frame,
+        gpu: Option<&GPUMetrics>,
+        sensors: &SensorMetrics,
+        dedicated: bool,
+        area: Rect,
+    ) {
+        let (role, color, history) = if dedicated {
+            ("dGPU", PALETTE.gpu, &self.radeon_history)
+        } else {
+            ("iGPU", PALETTE.cpu, &self.intel_history)
+        };
+        let name = gpu
+            .map(|gpu| gpu.name.as_str())
+            .unwrap_or("Telemetry unavailable");
+        let inner = draw_panel(frame, area, format!(" {role} · {name} "), color);
+        let Some(gpu) = gpu else {
+            if dedicated {
+                draw_gpu_history(frame, inner, history, color, "No dGPU telemetry");
+            } else {
+                let (_, chart) = bottom_history_row(inner);
+                draw_inline_history(frame, chart, "Load history ", history, |p| *p);
+            }
+            return;
+        };
+        let meter_height = match (dedicated, inner.height) {
+            (true, 9..) => 5,
+            (true, 6..) | (false, 7..) => 3,
+            (true, 4..) => 2,
+            _ => 1,
+        };
+        let [meter, details] =
+            Layout::vertical([Constraint::Length(meter_height), Constraint::Fill(1)]).areas(inner);
+
+        let shared = optional_bytes(gpu.shared_used_bytes);
+        let sleeping = gpu.is_active == Some(false);
+        let mut lines = if dedicated {
+            let used = optional_bytes(gpu.vram_used_bytes);
+            let total = optional_bytes(gpu.vram_total_bytes);
+            let vram_ratio = gpu
+                .vram_used_bytes
+                .zip(gpu.vram_total_bytes)
+                .and_then(|(used, total)| ratio_percent(used, total));
+            let label = vram_ratio
+                .map(|p| format!("VRAM {used} / {total} · {p:.0}%"))
+                .unwrap_or_else(|| format!("VRAM {used} / {total}"));
+            let label = if sleeping {
+                format!("Sleeping\n{label}")
+            } else {
+                label
+            };
+            draw_meter(frame, meter, vram_ratio, label, PALETTE.memory);
+            vec![
+                Line::from(format!(
+                    "Prox {}   GPU {}   Rail {}",
+                    temperature(sensors.discrete_gpu_proximity),
+                    temperature(sensors.discrete_gpu_die.or(gpu.driver_temperature)),
+                    watts(sensors.discrete_gpu_watts)
+                )),
+                Line::from(format!(
+                    "Shared {shared}   Core {}   Mem {}",
+                    clock(gpu.core_clock_mhz),
+                    clock(gpu.memory_clock_mhz)
+                )),
+            ]
+        } else {
+            let load = match (gpu.is_active, gpu.utilization_percent) {
+                (Some(false), _) => "Sleeping".into(),
+                (_, Some(load)) => format!("{load:.1}% GPU load"),
+                (Some(true), None) => "Awake · GPU load N/A".into(),
+                _ => "GPU load N/A".into(),
+            };
+            draw_meter(frame, meter, gpu.utilization_percent, load, color);
+            vec![
+                Line::from(format!(
+                    "Shared RAM {shared}   GPU {}",
+                    temperature(sensors.integrated_gpu)
+                )),
+                Line::from(format!(
+                    "Engine 0 {}   Core {}   Mem {}",
+                    gpu.engine0_percent
+                        .map(|p| format!("{p:.0}%"))
+                        .unwrap_or_else(|| "N/A".into()),
+                    clock(gpu.core_clock_mhz),
+                    clock(gpu.memory_clock_mhz)
+                )),
+            ]
+        };
+        if dedicated && details.height >= 5 {
+            if let Some((used, total)) = gpu.vram_used_bytes.zip(gpu.vram_total_bytes) {
+                lines.push(Line::from(format!(
+                    "VRAM headroom {}",
+                    bytes(total.saturating_sub(used))
+                )));
+            }
+        }
+        if let Some(pid) = gpu.active_process_pid {
+            let submitter = gpu
+                .active_process_name
+                .as_ref()
+                .map(|name| format!("{pid} · {name}"))
+                .unwrap_or_else(|| format!("PID {pid}"));
+            lines.push(Line::from(format!("Last GPU submit {submitter}")));
+        }
+        if dedicated {
+            let chart_rows = if details.height >= 3 { 2 } else { 1 };
+            let [stats, chart] = Layout::vertical([
+                Constraint::Length(
+                    (lines.len() as u16).min(details.height.saturating_sub(chart_rows)),
+                ),
+                Constraint::Fill(1),
+            ])
+            .areas(details);
+            frame.render_widget(Paragraph::new(lines).fg(PALETTE.text), stats);
+            let placeholder = if sleeping {
+                "Waiting for GPU to wake"
+            } else {
+                "Waiting for load samples"
+            };
+            draw_gpu_history(frame, chart, history, color, placeholder);
+            return;
+        }
+        let (stats, chart) = bottom_history_row(details);
+        frame.render_widget(Paragraph::new(lines).fg(PALETTE.text), stats);
+        draw_inline_history(frame, chart, "Load history ", history, |p| *p);
+    }
+
+    fn render_power(
+        &self,
+        frame: &mut Frame,
+        power: &PowerMetrics,
+        cpu: &CPUMetrics,
+        sensors: &SensorMetrics,
+        area: Rect,
+    ) {
+        let [electrical, thermal] =
+            Layout::horizontal([Constraint::Percentage(48), Constraint::Fill(1)]).areas(area);
+        let electrical = draw_panel(frame, electrical, " Power ", PALETTE.memory);
+        let color = if cpu.is_throttled {
+            PALETTE.warning
+        } else {
+            PALETTE.cpu
+        };
+        let thermal = draw_panel(frame, thermal, " Thermals · physical cores ", color);
+        let source = match power.is_on_ac {
+            Some(true) => "AC",
+            Some(false) => "Battery",
+            None => "N/A",
+        };
+        let charge = power
+            .battery_percent
+            .map(|p| format!("{p:.0}%"))
+            .unwrap_or_else(|| "N/A".into());
+        let net = power
+            .battery_watts
+            .map(|watts| format!("{watts:+.1}W"))
+            .unwrap_or_else(|| "N/A".into());
+        let adapter = power
+            .adapter_watts
+            .map(|watts| format!("{watts}W"))
+            .unwrap_or_else(|| "N/A".into());
+        let fans: Vec<_> = sensors
+            .fan_rpm
+            .iter()
+            .flatten()
+            .map(|rpm| rpm.to_string())
+            .collect();
+        let fans = if fans.is_empty() {
+            "N/A".into()
+        } else {
+            format!("{} RPM", fans.join(" / "))
+        };
+        let cores: Vec<_> = sensors
+            .core_temperatures
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &temp)| temp.map(|temp| format!("C{index} {temp:.0}°C")))
+            .collect();
+        let cores = if cores.is_empty() {
+            "Core sensors N/A".into()
+        } else {
+            cores.join("  ")
+        };
+        let limit = if cpu.thermal_speed_limit == 0 {
+            "N/A".into()
+        } else {
+            format!("{}%", cpu.thermal_speed_limit)
+        };
+        let limits = if thermal.width >= 54 {
+            format!(
+                "CPU limit {limit}   Fans {fans}   Prox {}",
+                temperature(sensors.cpu_proximity)
+            )
+        } else {
+            format!("Limit {limit} · Fans {fans}")
+        };
+        let thermal_line = if self.severe_thermal_samples > 0 {
+            Line::styled(
+                limits,
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Line::from(limits)
+        };
+        let cpu_power = if sensors.cpu_package_watts.is_some() {
+            format!("CPU pkg {}", watts(sensors.cpu_package_watts))
+        } else {
+            format!("CPU rail {}", watts(sensors.cpu_rail_watts))
+        };
+        let input_power = if sensors.system_watts.is_some() {
+            format!("System {}", watts(sensors.system_watts))
+        } else {
+            format!("DC in {}", watts(sensors.dc_input_watts))
+        };
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(if electrical.width < 50 {
+                    format!("{source} {adapter} · {charge} · Net {net}")
+                } else {
+                    format!("{source} · Adapter {adapter}   Charge {charge}   Net {net}")
+                }),
+                Line::from(format!(
+                    "{cpu_power}   {input_power}   Batt {}",
+                    temperature(sensors.battery_temperature)
+                )),
+            ])
+            .fg(PALETTE.text),
+            electrical,
+        );
+        frame.render_widget(
+            Paragraph::new(vec![Line::from(cores), thermal_line]).fg(PALETTE.text),
+            thermal,
+        );
+    }
+
+    fn render_processes(
+        frame: &mut Frame,
+        processes: &[ProcessInfo],
+        offset: usize,
+        cpu: bool,
+        area: Rect,
+    ) {
+        let (title, color) = if cpu {
+            (" Top CPU processes ", PALETTE.cpu)
+        } else {
+            (" Top RAM processes ", PALETTE.memory)
+        };
+        let inner = draw_panel(frame, area, title, color);
+        if processes.is_empty() {
+            frame.render_widget(
+                Paragraph::new("Sampling processes…").fg(PALETTE.muted),
+                inner,
+            );
+            return;
+        }
+        let rows_visible = usize::from(inner.height.saturating_sub(1));
+        let offset = offset.min(processes.len().saturating_sub(rows_visible));
+        let rows = processes
+            .iter()
+            .skip(offset)
+            .take(rows_visible)
+            .map(|process| {
+                Row::new([
+                    Cell::from(process.pid.to_string()).fg(PALETTE.muted),
+                    Cell::from(format!("{:.1}", process.cpu_percent)).fg(if cpu {
+                        color
+                    } else {
+                        PALETTE.text
+                    }),
+                    Cell::from(bytes(process.memory_bytes)).fg(if cpu {
+                        PALETTE.text
+                    } else {
+                        color
+                    }),
+                    Cell::from(format!("{:.1}", process.memory_percent)).fg(PALETTE.text),
+                    Cell::from(process.name.as_str()).fg(PALETTE.text),
+                ])
+            });
+
+        let widths = [
+            Constraint::Length(6),
+            Constraint::Length(6),
+            Constraint::Length(10),
+            Constraint::Length(5),
+            Constraint::Fill(1),
+        ];
+        let header = Row::new(["PID", "CPU%", "RSS", "RAM%", "PROCESS"]).style(
+            Style::default()
+                .fg(PALETTE.text)
+                .bg(PALETTE.track)
+                .add_modifier(Modifier::BOLD),
+        );
+        frame.render_widget(
+            Table::new(rows, widths).header(header).column_spacing(1),
+            inner,
+        );
+    }
+}
+
+fn draw_panel(
+    frame: &mut Frame,
+    area: Rect,
+    title: impl Into<Line<'static>>,
+    accent: Color,
+) -> Rect {
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(PALETTE.border))
+        .title_style(Style::default().fg(accent).bold())
+        .title(title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    inner
+}
+
+fn draw_meter(frame: &mut Frame, area: Rect, percent: Option<f64>, label: String, accent: Color) {
+    frame.render_widget(
+        Meter {
+            percent,
+            label: &label,
+            accent,
+            track: PALETTE.track,
+            text: PALETTE.text,
+            ink: PALETTE.background,
+            use_color: *USE_COLOR,
+        },
+        area,
+    );
+}
+
+fn ratio_percent(used: u64, total: u64) -> Option<f64> {
+    (total > 0).then(|| 100.0 * used as f64 / total as f64)
+}
+
+fn thread_bar(percent: f64, width: usize) -> [Span<'static>; 3] {
+    let filled = (percent.clamp(0.0, 100.0) * width as f64 / 100.0).round() as usize;
+    let empty = if *USE_COLOR { "▮" } else { "▯" };
+    [
+        Span::raw(" "),
+        Span::styled("▮".repeat(filled), Style::default().fg(PALETTE.cpu)),
+        Span::styled(
+            empty.repeat(width - filled),
+            Style::default().fg(PALETTE.segment_track),
+        ),
+    ]
+}
+
+fn bottom_history_row(area: Rect) -> (Rect, Rect) {
+    let [details, history] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
+    (details, history)
+}
+
+fn recent_samples<T: Clone + Default>(
+    history: &RingBuffer<T>,
+    width: usize,
+) -> impl Iterator<Item = &T> {
+    let count = history.len().min(width);
+    let capacity = history.capacity();
+    let start = (history.head + capacity - count) % capacity;
+    (0..count).map(move |offset| &history.data[(start + offset) % capacity])
+}
+
+fn draw_inline_history<T: Clone + Default>(
+    frame: &mut Frame,
+    area: Rect,
+    label: &str,
+    history: &RingBuffer<T>,
+    sample: impl Fn(&T) -> Option<f64>,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let width = usize::from(area.width).saturating_sub(label.len());
+    let bars: String = recent_samples(history, width)
+        .map(|value| {
+            sample(value)
+                .filter(|load| load.is_finite())
+                .map(|load| {
+                    let level = (load.clamp(0.0, 100.0) * 0.04).ceil() as usize;
+                    HISTORY_LEVELS[level.saturating_sub(1)]
+                })
+                .unwrap_or(" ")
+        })
+        .collect();
+    frame.render_widget(
+        Line::from(vec![
+            Span::styled(label, Style::default().fg(PALETTE.muted)),
+            Span::styled(bars, Style::default().fg(PALETTE.cpu)),
+        ]),
+        area,
+    );
+}
+
+fn draw_gpu_history(
+    frame: &mut Frame,
+    area: Rect,
+    history: &RingBuffer<Option<f64>>,
+    accent: Color,
+    placeholder: &str,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let [header, plot] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
+    let width = usize::from(plot.width);
+    let heights: Vec<_> = recent_samples(history, width)
+        .map(|sample| {
+            sample.filter(|load| load.is_finite()).map(|load| {
+                let height = load.clamp(0.0, 100.0) * f64::from(plot.height) / 100.0;
+                height.ceil() as u16
+            })
+        })
+        .collect();
+    let has_samples = heights.iter().any(Option::is_some);
+    let title = if has_samples {
+        "Load history · 0–100%".to_owned()
+    } else {
+        format!("Load history · {placeholder}")
+    };
+    frame.render_widget(Paragraph::new(title).fg(PALETTE.muted), header);
+
+    let track = Style::default().fg(PALETTE.segment_track);
+    let fill = Style::default().fg(accent);
+    let padding = HISTORY_LEVELS[0].repeat(width - heights.len());
+    let lines: Vec<_> = (1..=plot.height)
+        .rev()
+        .map(|level| {
+            let mut segments = Vec::with_capacity(heights.len() + 1);
+            segments.push(Span::styled(padding.as_str(), track));
+            segments.extend(heights.iter().map(|height| match height {
+                Some(height) if *height >= level => Span::styled("▪", fill),
+                Some(0) if level == 1 => Span::styled("▁", fill),
+                _ => Span::styled(HISTORY_LEVELS[0], track),
+            }));
+            Line::from(segments)
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), plot);
+}
+
+fn bytes(bytes: u64) -> String {
+    const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes}B")
+    } else {
+        format!("{value:.1}{}", UNITS[unit])
+    }
+}
+
+fn optional_bytes(value: Option<u64>) -> String {
+    value.map(bytes).unwrap_or_else(|| "N/A".into())
+}
+
+fn rate(value: Option<f64>) -> String {
+    value
+        .map(|value| format!("{}/s", bytes(value.round() as u64)))
+        .unwrap_or_else(|| "N/A".into())
+}
+
+fn temperature(value: Option<f64>) -> String {
+    value
+        .map(|value| format!("{value:.0}°C"))
+        .unwrap_or_else(|| "N/A".into())
+}
+
+fn watts(value: Option<f64>) -> String {
+    value
+        .map(|watts| format!("{watts:.1}W"))
+        .unwrap_or_else(|| "N/A".into())
+}
+
+fn clock(value: Option<u32>) -> String {
+    value
+        .map(|value| format!("{value}MHz"))
+        .unwrap_or_else(|| "N/A".into())
+}
+
+fn uptime(seconds: u64) -> String {
+    let (days, hours, mins) = (seconds / 86400, seconds / 3600 % 24, seconds / 60 % 60);
+    if days > 0 {
+        format!("{days}d {hours}h {mins}m")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else {
+        format!("{mins}m")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn inline_history_uses_the_bottom_row_and_leaves_gaps_for_missing_samples() {
+        let mut history = RingBuffer::new(5);
+        for sample in [Some(0.0), Some(25.0), None, Some(50.0), Some(100.0)] {
+            history.push(sample);
+        }
+        let mut terminal = Terminal::new(TestBackend::new(18, 6)).unwrap();
+        terminal
+            .draw(|frame| {
+                let (_, chart) = bottom_history_row(frame.area());
+                draw_inline_history(frame, chart, "Load history ", &history, |p| *p);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let row: String = (0..18).map(|x| buffer[(x, 5)].symbol()).collect();
+        assert_eq!(row, "Load history ⣀⣀ ⣤⣿");
+        assert_eq!(buffer[(13, 4)].symbol(), " ");
+    }
+
+    #[test]
+    fn gpu_history_keeps_missing_samples_distinct_from_zero_after_wrapping() {
+        let mut history = RingBuffer::new(3);
+        for sample in [Some(50.0), Some(100.0), None, Some(0.0)] {
+            history.push(sample);
+        }
+        let mut terminal = Terminal::new(TestBackend::new(32, 4)).unwrap();
+        terminal
+            .draw(|frame| draw_gpu_history(frame, frame.area(), &history, PALETTE.gpu, "Waiting"))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        for y in 1..4 {
+            assert_eq!(buffer[(29, y)].symbol(), "▪");
+            assert_eq!(buffer[(30, y)].symbol(), "⣀");
+            assert_eq!(buffer[(30, y)].fg, PALETTE.segment_track);
+        }
+        assert_eq!(buffer[(31, 1)].symbol(), "⣀");
+        assert_eq!(buffer[(31, 3)].symbol(), "▁");
+    }
+}
