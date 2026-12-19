@@ -748,20 +748,11 @@ fn draw_inline_history<T: Clone + Default>(
         .map(|value| {
             sample(value)
                 .filter(|load| load.is_finite())
-                .map(|load| {
-                    let level = (load.clamp(0.0, 100.0) * 0.04).ceil() as usize;
-                    HISTORY_LEVELS[level.saturating_sub(1)]
-                })
+                .map(history_glyph)
                 .unwrap_or(" ")
         })
         .collect();
-    frame.render_widget(
-        Line::from(vec![
-            Span::styled(label, Style::default().fg(PALETTE.muted)),
-            Span::styled(bars, Style::default().fg(PALETTE.cpu)),
-        ]),
-        area,
-    );
+    draw_history_line(frame, area, label, Span::raw(bars).fg(PALETTE.cpu));
 }
 
 fn draw_gpu_history(
@@ -809,6 +800,18 @@ fn draw_gpu_history(
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), plot);
+}
+
+fn history_glyph(load: f64) -> &'static str {
+    let level = (load.clamp(0.0, 100.0) * 0.04).ceil() as usize;
+    HISTORY_LEVELS[level.saturating_sub(1)]
+}
+
+fn draw_history_line(frame: &mut Frame, area: Rect, label: &str, bars: Span<'_>) {
+    frame.render_widget(
+        Line::from(vec![Span::raw(label).fg(PALETTE.muted), bars]),
+        area,
+    );
 }
 
 fn bytes(bytes: u64) -> String {
