@@ -743,33 +743,25 @@ fn draw_gpu_history(frame: &mut Frame, area: Rect, history: &RingBuffer<Option<f
         return;
     }
     let width = usize::from(area.width).saturating_sub(LABEL.len());
-    let samples: Vec<_> = recent_samples(history, history.len())
-        .filter_map(|sample| sample.filter(|load| load.is_finite()))
-        .collect();
-    let samples = &samples[samples.len().saturating_sub(width)..];
-    if samples.is_empty() {
-        let (_, baseline) = bottom_history_row(area);
-        let track = Span::raw(HISTORY_LEVELS[0].repeat(width)).fg(PALETTE.segment_track);
-        draw_history_line(frame, baseline, LABEL, track);
-        return;
-    }
-
     let dots_per_cell = HISTORY_LEVELS.len();
     let plot_height = usize::from(area.height) * dots_per_cell;
-    let heights: Vec<_> = (0..width)
-        .map(|column| {
-            let load = samples[column * samples.len() / width];
-            ((load.clamp(0.0, 100.0) * plot_height as f64 / 100.0).ceil() as usize).max(1)
+    let heights: Vec<_> = recent_samples(history, width)
+        .map(|sample| {
+            sample.filter(|load| load.is_finite()).map(|load| {
+                ((load.clamp(0.0, 100.0) * plot_height as f64 / 100.0).ceil() as usize).max(1)
+            })
         })
         .collect();
-    let indent = " ".repeat(LABEL.len());
-    let rows: Vec<_> = (0..usize::from(area.height))
+    let padding = width - heights.len();
+    let indent = " ".repeat(LABEL.len() + padding);
+    let mut rows: Vec<_> = (1..usize::from(area.height))
         .rev()
         .map(|row| {
             let bars: String = heights
                 .iter()
                 .map(|height| {
                     let dots = height
+                        .unwrap_or_default()
                         .saturating_sub(row * dots_per_cell)
                         .min(dots_per_cell);
                     match dots {
@@ -778,13 +770,21 @@ fn draw_gpu_history(frame: &mut Frame, area: Rect, history: &RingBuffer<Option<f
                     }
                 })
                 .collect();
-            let label = if row == 0 { LABEL } else { &indent };
             Line::from(vec![
-                Span::raw(label).fg(PALETTE.muted),
+                Span::raw(indent.as_str()),
                 Span::raw(bars).fg(PALETTE.cpu),
             ])
         })
         .collect();
+    let mut baseline = vec![
+        Span::raw(LABEL).fg(PALETTE.muted),
+        Span::raw(HISTORY_LEVELS[0].repeat(padding)).fg(PALETTE.segment_track),
+    ];
+    baseline.extend(heights.iter().map(|height| match height {
+        Some(dots) => Span::raw(HISTORY_LEVELS[(*dots).min(dots_per_cell) - 1]).fg(PALETTE.cpu),
+        None => Span::raw(HISTORY_LEVELS[0]).fg(PALETTE.segment_track),
+    }));
+    rows.push(Line::from(baseline));
     frame.render_widget(Paragraph::new(rows), area);
 }
 
@@ -902,28 +902,33 @@ mod tests {
             active_process_name: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(32, 16)).unwrap();
-        terminal
-            .draw(|frame| {
-                dashboard.render_gpu(
-                    frame,
-                    Some(&gpu),
-                    &SensorMetrics::default(),
-                    true,
-                    frame.area(),
-                );
-            })
-            .unwrap();
+        let render = |dashboard: &Dashboard, frame: &mut Frame| {
+            dashboard.render_gpu(
+                frame,
+                Some(&gpu),
+                &SensorMetrics::default(),
+                true,
+                frame.area(),
+            );
+        };
+        terminal.draw(|frame| render(&dashboard, frame)).unwrap();
         let buffer = terminal.backend().buffer();
         let row: String = (1..31).map(|x| buffer[(x, 14)].symbol()).collect();
-        assert_eq!(
-            row,
-            format!("Load history {}{}", "⣿".repeat(12), "⣀".repeat(5))
-        );
+        assert_eq!(row, format!("Load history {}⣿⣀⣿⣀", "⣀".repeat(13)));
         let submitter: String = (1..23).map(|x| buffer[(x, 8)].symbol()).collect();
         assert_eq!(submitter, "Last GPU submit PID 42");
-        assert_eq!(buffer[(14, 9)].symbol(), "⣿");
-        assert_eq!(buffer[(20, 11)].symbol(), " ");
-        assert_eq!(buffer[(20, 12)].symbol(), "⣿");
-        assert_eq!(buffer[(26, 13)].symbol(), " ");
+        assert_eq!(buffer[(27, 9)].symbol(), "⣿");
+        assert_eq!(buffer[(28, 14)].fg, PALETTE.segment_track);
+        assert_eq!(buffer[(29, 11)].symbol(), " ");
+        assert_eq!(buffer[(29, 12)].symbol(), "⣿");
+        assert_eq!(buffer[(30, 13)].symbol(), " ");
+        assert_eq!(buffer[(30, 14)].fg, PALETTE.cpu);
+
+        dashboard.radeon_history.push(None);
+        terminal.draw(|frame| render(&dashboard, frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(28, 12)].symbol(), "⣿");
+        assert_eq!(buffer[(29, 14)].fg, PALETTE.cpu);
+        assert_eq!(buffer[(30, 14)].fg, PALETTE.segment_track);
     }
 }
