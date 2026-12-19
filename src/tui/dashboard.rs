@@ -387,12 +387,8 @@ impl Dashboard {
             .unwrap_or("Telemetry unavailable");
         let inner = draw_panel(frame, area, format!(" {role} · {name} "), color);
         let Some(gpu) = gpu else {
-            if dedicated {
-                draw_gpu_history(frame, inner, history, color, "No dGPU telemetry");
-            } else {
-                let (_, chart) = bottom_history_row(inner);
-                draw_inline_history(frame, chart, "Load history ", history, |p| *p);
-            }
+            let (_, chart) = bottom_history_row(inner);
+            draw_gpu_history(frame, chart, history);
             return;
         };
         let meter_height = match (dedicated, inner.height) {
@@ -474,27 +470,13 @@ impl Dashboard {
                 .unwrap_or_else(|| format!("PID {pid}"));
             lines.push(Line::from(format!("Last GPU submit {submitter}")));
         }
-        if dedicated {
-            let chart_rows = if details.height >= 3 { 2 } else { 1 };
-            let [stats, chart] = Layout::vertical([
-                Constraint::Length(
-                    (lines.len() as u16).min(details.height.saturating_sub(chart_rows)),
-                ),
-                Constraint::Fill(1),
-            ])
-            .areas(details);
-            frame.render_widget(Paragraph::new(lines).fg(PALETTE.text), stats);
-            let placeholder = if sleeping {
-                "Waiting for GPU to wake"
-            } else {
-                "Waiting for load samples"
-            };
-            draw_gpu_history(frame, chart, history, color, placeholder);
-            return;
-        }
-        let (stats, chart) = bottom_history_row(details);
+        let [stats, chart] = Layout::vertical([
+            Constraint::Length((lines.len() as u16).min(details.height.saturating_sub(1))),
+            Constraint::Fill(1),
+        ])
+        .areas(details);
         frame.render_widget(Paragraph::new(lines).fg(PALETTE.text), stats);
-        draw_inline_history(frame, chart, "Load history ", history, |p| *p);
+        draw_gpu_history(frame, chart, history);
     }
 
     fn render_power(
@@ -755,51 +737,55 @@ fn draw_inline_history<T: Clone + Default>(
     draw_history_line(frame, area, label, Span::raw(bars).fg(PALETTE.cpu));
 }
 
-fn draw_gpu_history(
-    frame: &mut Frame,
-    area: Rect,
-    history: &RingBuffer<Option<f64>>,
-    accent: Color,
-    placeholder: &str,
-) {
+fn draw_gpu_history(frame: &mut Frame, area: Rect, history: &RingBuffer<Option<f64>>) {
+    const LABEL: &str = "Load history ";
     if area.is_empty() {
         return;
     }
-    let [header, plot] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
-    let width = usize::from(plot.width);
-    let heights: Vec<_> = recent_samples(history, width)
-        .map(|sample| {
-            sample.filter(|load| load.is_finite()).map(|load| {
-                let height = load.clamp(0.0, 100.0) * f64::from(plot.height) / 100.0;
-                height.ceil() as u16
-            })
-        })
+    let width = usize::from(area.width).saturating_sub(LABEL.len());
+    let samples: Vec<_> = recent_samples(history, history.len())
+        .filter_map(|sample| sample.filter(|load| load.is_finite()))
         .collect();
-    let has_samples = heights.iter().any(Option::is_some);
-    let title = if has_samples {
-        "Load history · 0–100%".to_owned()
-    } else {
-        format!("Load history · {placeholder}")
-    };
-    frame.render_widget(Paragraph::new(title).fg(PALETTE.muted), header);
+    let samples = &samples[samples.len().saturating_sub(width)..];
+    if samples.is_empty() {
+        let (_, baseline) = bottom_history_row(area);
+        let track = Span::raw(HISTORY_LEVELS[0].repeat(width)).fg(PALETTE.segment_track);
+        draw_history_line(frame, baseline, LABEL, track);
+        return;
+    }
 
-    let track = Style::default().fg(PALETTE.segment_track);
-    let fill = Style::default().fg(accent);
-    let padding = HISTORY_LEVELS[0].repeat(width - heights.len());
-    let lines: Vec<_> = (1..=plot.height)
-        .rev()
-        .map(|level| {
-            let mut segments = Vec::with_capacity(heights.len() + 1);
-            segments.push(Span::styled(padding.as_str(), track));
-            segments.extend(heights.iter().map(|height| match height {
-                Some(height) if *height >= level => Span::styled("▪", fill),
-                Some(0) if level == 1 => Span::styled("▁", fill),
-                _ => Span::styled(HISTORY_LEVELS[0], track),
-            }));
-            Line::from(segments)
+    let dots_per_cell = HISTORY_LEVELS.len();
+    let plot_height = usize::from(area.height) * dots_per_cell;
+    let heights: Vec<_> = (0..width)
+        .map(|column| {
+            let load = samples[column * samples.len() / width];
+            ((load.clamp(0.0, 100.0) * plot_height as f64 / 100.0).ceil() as usize).max(1)
         })
         .collect();
-    frame.render_widget(Paragraph::new(lines), plot);
+    let indent = " ".repeat(LABEL.len());
+    let rows: Vec<_> = (0..usize::from(area.height))
+        .rev()
+        .map(|row| {
+            let bars: String = heights
+                .iter()
+                .map(|height| {
+                    let dots = height
+                        .saturating_sub(row * dots_per_cell)
+                        .min(dots_per_cell);
+                    match dots {
+                        0 => " ",
+                        _ => HISTORY_LEVELS[dots - 1],
+                    }
+                })
+                .collect();
+            let label = if row == 0 { LABEL } else { &indent };
+            Line::from(vec![
+                Span::raw(label).fg(PALETTE.muted),
+                Span::raw(bars).fg(PALETTE.cpu),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(rows), area);
 }
 
 fn history_glyph(load: f64) -> &'static str {
@@ -893,22 +879,51 @@ mod tests {
     }
 
     #[test]
-    fn gpu_history_keeps_missing_samples_distinct_from_zero_after_wrapping() {
-        let mut history = RingBuffer::new(3);
-        for sample in [Some(50.0), Some(100.0), None, Some(0.0)] {
+    fn dedicated_gpu_scales_history_vertically_below_the_last_submitter() {
+        let mut history = RingBuffer::new(4);
+        for sample in [Some(25.0), Some(100.0), None, Some(50.0), Some(0.0)] {
             history.push(sample);
         }
-        let mut terminal = Terminal::new(TestBackend::new(32, 4)).unwrap();
+        let mut dashboard = Dashboard::new();
+        dashboard.radeon_history = history;
+        let gpu = GPUMetrics {
+            name: "Radeon".into(),
+            vendor: GPUVendor::AMD,
+            is_active: Some(true),
+            utilization_percent: Some(0.0),
+            shared_used_bytes: None,
+            vram_used_bytes: None,
+            vram_total_bytes: None,
+            engine0_percent: None,
+            driver_temperature: None,
+            core_clock_mhz: None,
+            memory_clock_mhz: None,
+            active_process_pid: Some(42),
+            active_process_name: None,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(32, 16)).unwrap();
         terminal
-            .draw(|frame| draw_gpu_history(frame, frame.area(), &history, PALETTE.gpu, "Waiting"))
+            .draw(|frame| {
+                dashboard.render_gpu(
+                    frame,
+                    Some(&gpu),
+                    &SensorMetrics::default(),
+                    true,
+                    frame.area(),
+                );
+            })
             .unwrap();
         let buffer = terminal.backend().buffer();
-        for y in 1..4 {
-            assert_eq!(buffer[(29, y)].symbol(), "▪");
-            assert_eq!(buffer[(30, y)].symbol(), "⣀");
-            assert_eq!(buffer[(30, y)].fg, PALETTE.segment_track);
-        }
-        assert_eq!(buffer[(31, 1)].symbol(), "⣀");
-        assert_eq!(buffer[(31, 3)].symbol(), "▁");
+        let row: String = (1..31).map(|x| buffer[(x, 14)].symbol()).collect();
+        assert_eq!(
+            row,
+            format!("Load history {}{}", "⣿".repeat(12), "⣀".repeat(5))
+        );
+        let submitter: String = (1..23).map(|x| buffer[(x, 8)].symbol()).collect();
+        assert_eq!(submitter, "Last GPU submit PID 42");
+        assert_eq!(buffer[(14, 9)].symbol(), "⣿");
+        assert_eq!(buffer[(20, 11)].symbol(), " ");
+        assert_eq!(buffer[(20, 12)].symbol(), "⣿");
+        assert_eq!(buffer[(26, 13)].symbol(), " ");
     }
 }
