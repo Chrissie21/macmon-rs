@@ -168,4 +168,23 @@ pub unsafe fn cf_dict_get_bool(dict: *const std::ffi::c_void, key: &str) -> Opti
     cf_dict_get_value(dict, key).and_then(|v| cf_number_to_bool(v))
 }
 
+pub(crate) fn parse_property_list(bytes: &[u8]) -> Option<guards::CFGuard> {
+    let data = guards::CFGuard::new(unsafe {
+        CFDataCreate(kCFAllocatorDefault, bytes.as_ptr(), bytes.len() as CFIndex)
+    });
+    if data.is_null() {
+        return None;
+    }
+    let plist = guards::CFGuard::new(unsafe {
+        CFPropertyListCreateWithData(
+            kCFAllocatorDefault,
+            *data,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    });
+    (!plist.is_null()).then_some(plist)
+}
+
 pub const kIOMainPortDefault: libc::mach_port_t = 0;

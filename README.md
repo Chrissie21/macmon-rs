@@ -24,3 +24,16 @@ macmon
 ```
 
 A 130 × 40 terminal is a good fit. Press `h` for keyboard shortcuts or `q` to quit.
+
+## Intel GPU frequency with sudo
+
+Launch the release binary with administrator privileges to enable the optional
+Ventura `powermetrics` sampler.
+
+```sh
+cargo build --release --locked
+sudo ./target/release/macmon
+```
+
+The dashboard shows GT MHz when the sampler supplies an Intel frequency. Run
+`./target/release/macmon` for the rootless dashboard.

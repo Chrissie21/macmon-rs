@@ -79,6 +79,21 @@ impl Dashboard {
         ])
         .areas(area);
 
+        let active_state = |vendor| {
+            snapshot
+                .gpus
+                .iter()
+                .find(|gpu| gpu.vendor == vendor)
+                .and_then(|gpu| gpu.is_active)
+        };
+        let gpu_status = match (active_state(GPUVendor::AMD), active_state(GPUVendor::Intel)) {
+            (Some(true), _) => " · dGPU Active",
+            (Some(false), Some(true)) => " · iGPU Active",
+            (None, Some(true)) if !snapshot.gpus.iter().any(|gpu| gpu.vendor == GPUVendor::AMD) => {
+                " · iGPU Active"
+            }
+            _ => "",
+        };
         frame.render_widget(
             Line::from(vec![
                 Span::styled(
@@ -90,7 +105,7 @@ impl Dashboard {
                 ),
                 Span::styled(
                     format!(
-                        "  System monitor   ·   Up {}",
+                        "  System monitor   ·   Up {}{gpu_status}",
                         uptime(snapshot.uptime_seconds)
                     ),
                     Style::default().fg(PALETTE.muted),
@@ -382,15 +397,23 @@ impl Dashboard {
         } else {
             ("iGPU", PALETTE.cpu, &self.intel_history)
         };
-        let name = gpu
-            .map(|gpu| gpu.name.as_str())
-            .unwrap_or("Telemetry unavailable");
+        let name = match gpu {
+            Some(gpu) => match gpu.hardware_units {
+                Some(units) => {
+                    let unit = if dedicated { "CUs" } else { "EUs" };
+                    format!("{} · {units} {unit}", gpu.name)
+                }
+                None => gpu.name.clone(),
+            },
+            None => "Telemetry unavailable".into(),
+        };
         let inner = draw_panel(frame, area, format!(" {role} · {name} "), color);
         let Some(gpu) = gpu else {
             let (_, chart) = bottom_history_row(inner);
             draw_gpu_history(frame, chart, history);
             return;
         };
+        let sleeping = gpu.is_active == Some(false);
         let meter_height = match (dedicated, inner.height) {
             (true, 9..) => 5,
             (true, 6..) | (false, 7..) => 3,
@@ -401,10 +424,13 @@ impl Dashboard {
             Layout::vertical([Constraint::Length(meter_height), Constraint::Fill(1)]).areas(inner);
 
         let shared = optional_bytes(gpu.shared_used_bytes);
-        let sleeping = gpu.is_active == Some(false);
-        let mut lines = if dedicated {
+        let mut lines = Vec::new();
+        if dedicated {
             let used = optional_bytes(gpu.vram_used_bytes);
-            let total = optional_bytes(gpu.vram_total_bytes);
+            let total = gpu
+                .vram_total_bytes
+                .map(|bytes| format!("{:.2} GiB", bytes as f64 / 1024_f64.powi(3)))
+                .unwrap_or_else(|| "N/A".into());
             let vram_ratio = gpu
                 .vram_used_bytes
                 .zip(gpu.vram_total_bytes)
@@ -412,63 +438,122 @@ impl Dashboard {
             let label = vram_ratio
                 .map(|p| format!("VRAM {used} / {total} · {p:.0}%"))
                 .unwrap_or_else(|| format!("VRAM {used} / {total}"));
-            let label = if sleeping {
+            let label = if sleeping && meter.height >= 2 {
                 format!("Sleeping\n{label}")
+            } else if sleeping {
+                "Sleeping".into()
             } else {
                 label
             };
             draw_meter(frame, meter, vram_ratio, label, PALETTE.memory);
-            vec![
-                Line::from(format!(
-                    "Prox {}   GPU {}   Rail {}",
-                    temperature(sensors.discrete_gpu_proximity),
-                    temperature(sensors.discrete_gpu_die.or(gpu.driver_temperature)),
-                    watts(sensors.discrete_gpu_watts)
-                )),
-                Line::from(format!(
-                    "Shared {shared}   Core {}   Mem {}",
-                    clock(gpu.core_clock_mhz),
-                    clock(gpu.memory_clock_mhz)
-                )),
-            ]
-        } else {
-            let load = match (gpu.is_active, gpu.utilization_percent) {
-                (Some(false), _) => "Sleeping".into(),
-                (_, Some(load)) => format!("{load:.1}% GPU load"),
-                (Some(true), None) => "Awake · GPU load N/A".into(),
-                _ => "GPU load N/A".into(),
+            let (die, rail) = if sleeping {
+                (None, sensors.discrete_gpu_standby_watts)
+            } else {
+                (
+                    sensors.discrete_gpu_die.or(gpu.driver_temperature),
+                    sensors.discrete_gpu_watts,
+                )
             };
-            draw_meter(frame, meter, gpu.utilization_percent, load, color);
-            vec![
-                Line::from(format!(
-                    "Shared RAM {shared}   GPU {}",
-                    temperature(sensors.integrated_gpu)
-                )),
-                Line::from(format!(
-                    "Engine 0 {}   Core {}   Mem {}",
-                    gpu.engine0_percent
-                        .map(|p| format!("{p:.0}%"))
-                        .unwrap_or_else(|| "N/A".into()),
-                    clock(gpu.core_clock_mhz),
-                    clock(gpu.memory_clock_mhz)
-                )),
-            ]
-        };
-        if dedicated && details.height >= 5 {
+            let rail_label = if sleeping { "Standby rail" } else { "Rail" };
+            lines.push(Line::from(format!(
+                "Prox {}   GPU {}   {rail_label} {}",
+                temperature(sensors.discrete_gpu_proximity),
+                temperature(die),
+                watts(rail)
+            )));
+
+            let (core, memory) = if sleeping {
+                (None, None)
+            } else {
+                (gpu.core_clock_mhz, gpu.memory_clock_mhz)
+            };
+            lines.push(Line::from(format!(
+                "Shared {shared}   Core {}   Mem {}",
+                clock(core),
+                clock(memory)
+            )));
             if let Some((used, total)) = gpu.vram_used_bytes.zip(gpu.vram_total_bytes) {
                 lines.push(Line::from(format!(
                     "VRAM headroom {}",
                     bytes(total.saturating_sub(used))
                 )));
             }
+
+            let (load, renderer) = if sleeping {
+                (None, None)
+            } else {
+                (gpu.utilization_percent, gpu.renderer_percent)
+            };
+            let percent = |metric: Option<f64>| {
+                metric.map_or_else(|| "N/A".into(), |value| format!("{value:.0}%"))
+            };
+            lines.push(Line::from(format!(
+                "GPU load {}   Renderer {}",
+                percent(load),
+                percent(renderer)
+            )));
+        } else {
+            let load = match (gpu.is_active, gpu.utilization_percent) {
+                (Some(false), _) => "Sleeping".into(),
+                (_, Some(load)) => format!("{load:.1}% GPU load"),
+                (Some(true), None) => "Awake".into(),
+                _ => "GPU load unavailable".into(),
+            };
+            draw_meter(frame, meter, gpu.utilization_percent, load, color);
+
+            let mut memory = format!("Shared RAM {shared}");
+            if let Some(allocated) = gpu.shared_allocated_bytes {
+                memory.push_str(&format!(" / {} allocated", bytes(allocated)));
+            }
+            lines.push(Line::from(memory));
+
+            let mut engines = Vec::new();
+            if let Some(renderer) = gpu.renderer_percent {
+                engines.push(format!("Renderer {renderer:.0}%"));
+            }
+            if let Some(tiler) = gpu.tiler_percent {
+                engines.push(format!("Tiler {tiler:.0}%"));
+            }
+            if engines.is_empty() {
+                for (index, percent) in gpu.engine_percent.iter().enumerate() {
+                    if let Some(percent) = percent {
+                        engines.push(format!("Unit {index} {percent:.0}%"));
+                    }
+                }
+            }
+            if !engines.is_empty() {
+                lines.push(Line::from(engines.join(" · ")));
+            }
+
+            let mut live = Vec::new();
+            if let Some(frequency) = gpu.gt_frequency_mhz {
+                live.push(format!("GT {frequency} MHz"));
+            }
+            if let Some(power) = sensors.integrated_gpu_watts {
+                live.push(format!("GT rail {power:.3}W"));
+            } else if let Some(power) = sensors.gt_uncore_watts {
+                live.push(format!("GT + uncore {power:.1}W"));
+            }
+            if let Some(temperature) = sensors.integrated_gpu {
+                live.push(format!("GPU {temperature:.0}°C"));
+            }
+            if !live.is_empty() {
+                lines.push(Line::from(live.join(" · ")));
+            }
         }
-        if let Some(pid) = gpu.active_process_pid {
-            let submitter = gpu
-                .active_process_name
-                .as_ref()
-                .map(|name| format!("{pid} · {name}"))
-                .unwrap_or_else(|| format!("PID {pid}"));
-            lines.push(Line::from(format!("Last GPU submit {submitter}")));
+        if !sleeping {
+            if let Some(pid) = gpu.active_process_pid {
+                let submitter = gpu
+                    .active_process_name
+                    .as_ref()
+                    .map(|name| format!("{pid} · {name}"))
+                    .unwrap_or_else(|| format!("PID {pid}"));
+                if details.height >= 2 {
+                    let available = details.height.saturating_sub(2) as usize;
+                    lines.truncate(available);
+                    lines.push(Line::from(format!("Last GPU submit {submitter}")));
+                }
+            }
         }
         let [stats, chart] = Layout::vertical([
             Constraint::Length((lines.len() as u16).min(details.height.saturating_sub(1))),
@@ -889,12 +974,18 @@ mod tests {
         let gpu = GPUMetrics {
             name: "Radeon".into(),
             vendor: GPUVendor::AMD,
+            hardware_units: None,
             is_active: Some(true),
             utilization_percent: Some(0.0),
             shared_used_bytes: None,
+            shared_allocated_bytes: None,
             vram_used_bytes: None,
             vram_total_bytes: None,
-            engine0_percent: None,
+            renderer_percent: None,
+            tiler_percent: None,
+            engine_percent: [None; 4],
+            hardware_wait_ns: None,
+            gt_frequency_mhz: None,
             driver_temperature: None,
             core_clock_mhz: None,
             memory_clock_mhz: None,
@@ -915,20 +1006,131 @@ mod tests {
         let buffer = terminal.backend().buffer();
         let row: String = (1..31).map(|x| buffer[(x, 14)].symbol()).collect();
         assert_eq!(row, format!("Load history {}⣿⣀⣿⣀", "⣀".repeat(13)));
-        let submitter: String = (1..23).map(|x| buffer[(x, 8)].symbol()).collect();
+        let submitter: String = (1..23).map(|x| buffer[(x, 9)].symbol()).collect();
         assert_eq!(submitter, "Last GPU submit PID 42");
-        assert_eq!(buffer[(27, 9)].symbol(), "⣿");
+        assert_eq!(buffer[(27, 10)].symbol(), "⣿");
         assert_eq!(buffer[(28, 14)].fg, PALETTE.segment_track);
         assert_eq!(buffer[(29, 11)].symbol(), " ");
-        assert_eq!(buffer[(29, 12)].symbol(), "⣿");
+        assert_eq!(buffer[(29, 12)].symbol(), "⣤");
         assert_eq!(buffer[(30, 13)].symbol(), " ");
         assert_eq!(buffer[(30, 14)].fg, PALETTE.cpu);
 
         dashboard.radeon_history.push(None);
         terminal.draw(|frame| render(&dashboard, frame)).unwrap();
         let buffer = terminal.backend().buffer();
-        assert_eq!(buffer[(28, 12)].symbol(), "⣿");
+        assert_eq!(buffer[(28, 12)].symbol(), "⣤");
         assert_eq!(buffer[(29, 14)].fg, PALETTE.cpu);
         assert_eq!(buffer[(30, 14)].fg, PALETTE.segment_track);
+    }
+
+    #[test]
+    fn gpu_cards_keep_telemetry_and_history_in_reference_layout() {
+        let mut snapshot = SystemSnapshot::default();
+        snapshot.gpus.push(GPUMetrics {
+            name: "Radeon Pro 560".into(),
+            vendor: GPUVendor::AMD,
+            hardware_units: Some(16),
+            is_active: Some(true),
+            utilization_percent: Some(30.0),
+            shared_used_bytes: None,
+            shared_allocated_bytes: None,
+            vram_used_bytes: Some(1024_u64.pow(3)),
+            vram_total_bytes: Some(4 * 1024_u64.pow(3)),
+            renderer_percent: Some(25.0),
+            tiler_percent: None,
+            engine_percent: [None; 4],
+            hardware_wait_ns: None,
+            gt_frequency_mhz: None,
+            driver_temperature: Some(54.0),
+            core_clock_mhz: Some(900),
+            memory_clock_mhz: Some(1270),
+            active_process_pid: Some(42),
+            active_process_name: None,
+        });
+        snapshot.gpus.push(GPUMetrics {
+            name: "Intel HD Graphics 630".into(),
+            vendor: GPUVendor::Intel,
+            hardware_units: Some(24),
+            is_active: Some(true),
+            utilization_percent: Some(50.0),
+            shared_used_bytes: Some(1024_u64.pow(3)),
+            shared_allocated_bytes: None,
+            vram_used_bytes: None,
+            vram_total_bytes: None,
+            renderer_percent: None,
+            tiler_percent: None,
+            engine_percent: [Some(50.0), None, None, None],
+            hardware_wait_ns: None,
+            gt_frequency_mhz: Some(350),
+            driver_temperature: None,
+            core_clock_mhz: None,
+            memory_clock_mhz: None,
+            active_process_pid: None,
+            active_process_name: None,
+        });
+        snapshot.sensors.discrete_gpu_watts = Some(9.0);
+        let dashboard = Dashboard::new();
+        let mut terminal = Terminal::new(TestBackend::new(130, 40)).unwrap();
+        let render = |terminal: &mut Terminal<TestBackend>, snapshot: &SystemSnapshot| {
+            terminal
+                .draw(|frame| dashboard.render(frame, snapshot, 0))
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        let awake = render(&mut terminal, &snapshot);
+        for label in [
+            "dGPU Active",
+            "Radeon Pro 560 · 16 CUs",
+            "4.00 GiB",
+            "GPU load 30%",
+            "Renderer 25%",
+            "900MHz",
+            "1270MHz",
+            "54°C",
+            "9.0W",
+            "Last GPU submit PID 42",
+        ] {
+            assert!(awake.contains(label), "Missing {label}");
+        }
+        assert_eq!(awake.matches("Load history").count(), 2);
+
+        snapshot.gpus[0].is_active = Some(false);
+        snapshot.sensors.discrete_gpu_proximity = Some(48.0);
+        snapshot.sensors.discrete_gpu_standby_watts = Some(0.2);
+        let sleeping = render(&mut terminal, &snapshot);
+        assert!(sleeping.contains("Sleeping"));
+        assert!(sleeping.contains("iGPU Active"));
+        let intel_start = sleeping.find("iGPU · Intel HD Graphics 630").unwrap();
+        let intel_row = sleeping[..intel_start].chars().count() / 130;
+        let awake_intel_start = awake.find("iGPU · Intel HD Graphics 630").unwrap();
+        assert_eq!(intel_row, awake[..awake_intel_start].chars().count() / 130);
+        assert_eq!(intel_row, 18);
+        for label in [
+            "Prox 48°C",
+            "GPU N/A",
+            "Standby rail 0.2W",
+            "Shared N/A",
+            "Core N/A   Mem N/A",
+            "VRAM headroom 3.0GiB",
+            "GPU load N/A   Renderer N/A",
+        ] {
+            assert!(sleeping.contains(label), "Missing {label}");
+        }
+        assert_eq!(sleeping.matches("Load history").count(), 2);
+        for label in [
+            "900MHz",
+            "1270MHz",
+            "54°C",
+            "9.0W",
+            "Last GPU submit PID 42",
+        ] {
+            assert!(!sleeping.contains(label), "Stale {label}");
+        }
     }
 }

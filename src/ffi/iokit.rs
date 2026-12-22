@@ -39,6 +39,12 @@ extern "C" {
         output_size: *mut size_t,
     ) -> kern_return_t;
     pub fn IOObjectRetain(object: io_object_t) -> kern_return_t;
+    pub fn IORegistryEntryCreateCFProperty(
+        entry: io_registry_entry_t,
+        key: *const c_void,
+        allocator: *const c_void,
+        options: IOOptionBits,
+    ) -> *const c_void;
     pub fn IORegistryEntryCreateCFProperties(
         entry: io_registry_entry_t,
         properties: *mut *mut c_void,

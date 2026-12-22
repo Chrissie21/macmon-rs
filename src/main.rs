@@ -15,7 +15,7 @@ use std::io;
 use std::time::Duration;
 
 use crate::app::App;
-use crate::telemetry::TelemetryEngine;
+use crate::telemetry::{powermetrics::PowerMetricsReader, TelemetryEngine};
 
 #[derive(Parser, Debug)]
 #[command(name = "macmon", version, about = "Native macOS Resource Monitor TUI")]
@@ -34,7 +34,12 @@ fn main() -> Result<()> {
 
     let interval = args.interval.max(args.min_interval).max(1);
 
-    let samples = TelemetryEngine::new(interval)?.start();
+    let mut telemetry = TelemetryEngine::new(interval)?;
+    let powermetrics = PowerMetricsReader::start(interval);
+    if let Some(reader) = &powermetrics {
+        telemetry.set_powermetrics(reader);
+    }
+    let samples = telemetry.start();
 
     enable_raw_mode()?;
     let mut stdout = io::BufWriter::new(io::stdout());

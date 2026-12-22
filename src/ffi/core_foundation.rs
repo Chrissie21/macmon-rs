@@ -47,6 +47,15 @@ extern "C" {
         host_name: CFStringRef,
     ) -> CFTypeRef;
     pub fn CFEqual(first: CFTypeRef, second: CFTypeRef) -> bool;
+    pub fn CFArrayGetTypeID() -> CFTypeID;
+    pub fn CFDataCreate(allocator: CFAllocatorRef, bytes: *const u8, length: CFIndex) -> CFDataRef;
+    pub fn CFPropertyListCreateWithData(
+        allocator: CFAllocatorRef,
+        data: CFDataRef,
+        options: c_ulong,
+        format: *mut c_long,
+        error: *mut CFTypeRef,
+    ) -> CFTypeRef;
     pub fn CFDataGetTypeID() -> CFTypeID;
     pub fn CFDictionaryGetTypeID() -> CFTypeID;
     pub fn CFNumberGetTypeID() -> CFTypeID;

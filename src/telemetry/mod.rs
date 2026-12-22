@@ -2,6 +2,7 @@ pub mod cpu;
 pub mod gpu;
 pub mod memory;
 pub mod power;
+pub(crate) mod powermetrics;
 pub mod process;
 mod sensors;
 pub mod types;
@@ -23,6 +24,7 @@ pub struct TelemetryEngine {
     sensors: Option<sensors::SensorCollector>,
     snapshot: Arc<ArcSwap<SystemSnapshot>>,
     interval: Duration,
+    gpu_readings: Option<powermetrics::GpuReadings>,
 }
 
 impl TelemetryEngine {
@@ -36,7 +38,12 @@ impl TelemetryEngine {
             sensors: sensors::SensorCollector::new(),
             snapshot: Arc::new(ArcSwap::new(Arc::new(SystemSnapshot::default()))),
             interval: Duration::from_millis(interval_ms),
+            gpu_readings: None,
         })
+    }
+
+    pub(crate) fn set_powermetrics(&mut self, reader: &powermetrics::PowerMetricsReader) {
+        self.gpu_readings = Some(reader.readings());
     }
 
     pub fn start(mut self) -> Arc<ArcSwap<SystemSnapshot>> {
@@ -63,15 +70,25 @@ impl TelemetryEngine {
     fn collect_all(&mut self) -> anyhow::Result<SystemSnapshot> {
         let cpu = self.cpu.collect()?;
         let memory = self.memory.collect()?;
-        let gpus = self.gpu.collect();
+        let mut gpus = self.gpu.collect();
+        if let Some(gpu) = gpus
+            .iter_mut()
+            .find(|gpu| gpu.vendor == types::GPUVendor::Intel && gpu.is_active != Some(false))
+        {
+            gpu.gt_frequency_mhz = self
+                .gpu_readings
+                .as_ref()
+                .and_then(powermetrics::GpuReadings::frequency_mhz);
+        }
         let power = self.power.collect();
-        let discrete_awake = gpus
+        let discrete_active = gpus
             .iter()
-            .any(|gpu| gpu.vendor == types::GPUVendor::AMD && gpu.is_active == Some(true));
+            .find(|gpu| gpu.vendor == types::GPUVendor::AMD)
+            .and_then(|gpu| gpu.is_active);
         let sensors = self
             .sensors
             .as_ref()
-            .map(|collector| collector.collect(discrete_awake))
+            .map(|collector| collector.collect(discrete_active))
             .unwrap_or_default();
         let (top_cpu, top_mem) = self.process.collect(memory.total_bytes);
 
