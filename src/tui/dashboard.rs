@@ -2,7 +2,7 @@ use crate::telemetry::types::{
     CPUMetrics, GPUMetrics, GPUVendor, MemoryMetrics, MemoryPressureLevel, PowerMetrics,
     ProcessInfo, RingBuffer, SensorMetrics, SystemSnapshot,
 };
-use crate::tui::{theme::PALETTE, widgets::Meter};
+use crate::tui::{theme::palette, widgets::Meter};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style, Stylize},
@@ -60,12 +60,12 @@ impl Dashboard {
     pub fn render(&self, frame: &mut Frame, snapshot: &SystemSnapshot, process_offset: usize) {
         let area = frame.area();
         frame.render_widget(
-            Block::default().style(Style::default().fg(PALETTE.text).bg(PALETTE.background)),
+            Block::default().style(Style::default().fg(palette().text).bg(palette().background)),
             area,
         );
         if area.width < 76 || area.height < 24 {
             frame.render_widget(
-                Paragraph::new("Resize to at least 76 × 24 · q Quit").fg(PALETTE.muted),
+                Paragraph::new("Resize to at least 76 × 24 · q Quit").fg(palette().muted),
                 area,
             );
             return;
@@ -99,8 +99,8 @@ impl Dashboard {
                 Span::styled(
                     " MACMON ",
                     Style::default()
-                        .fg(PALETTE.background)
-                        .bg(PALETTE.cpu)
+                        .fg(palette().background)
+                        .bg(palette().cpu)
                         .bold(),
                 ),
                 Span::styled(
@@ -108,7 +108,7 @@ impl Dashboard {
                         "  System monitor   ·   Up {}{gpu_status}",
                         uptime(snapshot.uptime_seconds)
                     ),
-                    Style::default().fg(PALETTE.muted),
+                    Style::default().fg(palette().muted),
                 ),
             ]),
             header,
@@ -157,7 +157,7 @@ impl Dashboard {
             Paragraph::new(
                 " ↑↓ Scroll processes   PgUp/Dn First/last   r Reset history   h Help   q Quit",
             )
-            .fg(PALETTE.muted),
+            .fg(palette().muted),
             footer,
         );
     }
@@ -184,10 +184,10 @@ impl Dashboard {
             cpu.cores.len(),
             temperature(sensors.cpu_die)
         );
-        let inner = draw_panel(frame, area, title, PALETTE.cpu);
+        let inner = draw_panel(frame, area, title, palette().cpu);
         if cpu.cores.is_empty() {
             frame.render_widget(
-                Paragraph::new("Waiting for CPU data").fg(PALETTE.muted),
+                Paragraph::new("Waiting for CPU data").fg(palette().muted),
                 inner,
             );
             return;
@@ -205,7 +205,7 @@ impl Dashboard {
                 meter,
                 Some(cpu.aggregate_usage),
                 format!("{:.1}% CPU busy", cpu.aggregate_usage),
-                PALETTE.cpu,
+                palette().cpu,
             );
             let bar_width = usize::from(threads.width.saturating_sub(2) / 2).saturating_sub(11);
             let lines: Vec<_> = cpu
@@ -226,7 +226,7 @@ impl Dashboard {
                     Line::from(cells)
                 })
                 .collect();
-            frame.render_widget(Paragraph::new(lines).fg(PALETTE.text), threads);
+            frame.render_widget(Paragraph::new(lines).fg(palette().text), threads);
             draw_inline_history(frame, history, "CPU history ", &self.cpu_history, |p| {
                 Some(*p)
             });
@@ -250,7 +250,7 @@ impl Dashboard {
             meter,
             Some(cpu.aggregate_usage),
             format!("{:.1}% busy", cpu.aggregate_usage),
-            PALETTE.cpu,
+            palette().cpu,
         );
 
         let base = cpu
@@ -268,14 +268,14 @@ impl Dashboard {
                 cpu.aggregate_user, cpu.aggregate_system, cpu.aggregate_idle
             )
         };
-        frame.render_widget(Paragraph::new(summary_text).fg(PALETTE.text), summary);
+        frame.render_widget(Paragraph::new(summary_text).fg(palette().text), summary);
 
         let bar_width = usize::from(inner.width.saturating_sub(30));
         let heading = format!(
             "{:<4} {:>6} {:>5} {:>5} {:>5}",
             "CPU", "Busy%", "User", "Sys", "Idle"
         );
-        frame.render_widget(Paragraph::new(heading).fg(PALETTE.muted), headings);
+        frame.render_widget(Paragraph::new(heading).fg(palette().muted), headings);
         let lines: Vec<_> = cpu
             .cores
             .iter()
@@ -285,7 +285,7 @@ impl Dashboard {
                     Span::raw(format!("{:<4} ", format!("T{}", thread.index))),
                     Span::styled(
                         format!("{:>5.1}%", thread.usage_percent),
-                        Style::default().fg(PALETTE.cpu),
+                        Style::default().fg(palette().cpu),
                     ),
                     Span::raw(format!(
                         " {:>5.1} {:>5.1} {:>5.1}",
@@ -296,7 +296,7 @@ impl Dashboard {
                 Line::from(cells)
             })
             .collect();
-        frame.render_widget(Paragraph::new(lines).fg(PALETTE.text), rows);
+        frame.render_widget(Paragraph::new(lines).fg(palette().text), rows);
 
         draw_inline_history(frame, history, "CPU history ", &self.cpu_history, |p| {
             Some(*p)
@@ -304,10 +304,10 @@ impl Dashboard {
     }
 
     fn render_ram(frame: &mut Frame, ram: &MemoryMetrics, area: Rect) {
-        let inner = draw_panel(frame, area, " RAM ", PALETTE.memory);
+        let inner = draw_panel(frame, area, " RAM ", palette().memory);
         if ram.total_bytes == 0 {
             frame.render_widget(
-                Paragraph::new("Waiting for memory data").fg(PALETTE.muted),
+                Paragraph::new("Waiting for memory data").fg(palette().muted),
                 inner,
             );
             return;
@@ -319,9 +319,9 @@ impl Dashboard {
             None => "N/A",
         };
         let color = match ram.pressure_level {
-            Some(MemoryPressureLevel::Warning) => PALETTE.gpu,
-            Some(MemoryPressureLevel::Critical) => PALETTE.critical,
-            _ => PALETTE.memory,
+            Some(MemoryPressureLevel::Warning) => palette().gpu,
+            Some(MemoryPressureLevel::Critical) => palette().critical,
+            _ => palette().memory,
         };
         let [meter, stats] = Layout::vertical([
             Constraint::Length(if inner.height >= 8 { 3 } else { 1 }),
@@ -366,7 +366,7 @@ impl Dashboard {
                 bytes(ram.inactive_bytes)
             )),
         ];
-        frame.render_widget(Paragraph::new(lines).fg(PALETTE.text), stats);
+        frame.render_widget(Paragraph::new(lines).fg(palette().text), stats);
     }
 
     fn render_gpus(
@@ -393,9 +393,9 @@ impl Dashboard {
         area: Rect,
     ) {
         let (role, color, history) = if dedicated {
-            ("dGPU", PALETTE.gpu, &self.radeon_history)
+            ("dGPU", palette().gpu, &self.radeon_history)
         } else {
-            ("iGPU", PALETTE.cpu, &self.intel_history)
+            ("iGPU", palette().cpu, &self.intel_history)
         };
         let name = match gpu {
             Some(gpu) => match gpu.hardware_units {
@@ -445,7 +445,7 @@ impl Dashboard {
             } else {
                 label
             };
-            draw_meter(frame, meter, vram_ratio, label, PALETTE.memory);
+            draw_meter(frame, meter, vram_ratio, label, palette().memory);
             let (die, rail) = if sleeping {
                 (None, sensors.discrete_gpu_standby_watts)
             } else {
@@ -560,7 +560,7 @@ impl Dashboard {
             Constraint::Fill(1),
         ])
         .areas(details);
-        frame.render_widget(Paragraph::new(lines).fg(PALETTE.text), stats);
+        frame.render_widget(Paragraph::new(lines).fg(palette().text), stats);
         draw_gpu_history(frame, chart, history);
     }
 
@@ -574,11 +574,11 @@ impl Dashboard {
     ) {
         let [electrical, thermal] =
             Layout::horizontal([Constraint::Percentage(48), Constraint::Fill(1)]).areas(area);
-        let electrical = draw_panel(frame, electrical, " Power ", PALETTE.memory);
+        let electrical = draw_panel(frame, electrical, " Power ", palette().memory);
         let color = if cpu.is_throttled {
-            PALETTE.warning
+            palette().warning
         } else {
-            PALETTE.cpu
+            palette().cpu
         };
         let thermal = draw_panel(frame, thermal, " Thermals · physical cores ", color);
         let source = match power.is_on_ac {
@@ -663,11 +663,11 @@ impl Dashboard {
                     temperature(sensors.battery_temperature)
                 )),
             ])
-            .fg(PALETTE.text),
+            .fg(palette().text),
             electrical,
         );
         frame.render_widget(
-            Paragraph::new(vec![Line::from(cores), thermal_line]).fg(PALETTE.text),
+            Paragraph::new(vec![Line::from(cores), thermal_line]).fg(palette().text),
             thermal,
         );
     }
@@ -680,14 +680,14 @@ impl Dashboard {
         area: Rect,
     ) {
         let (title, color) = if cpu {
-            (" Top CPU processes ", PALETTE.cpu)
+            (" Top CPU processes ", palette().cpu)
         } else {
-            (" Top RAM processes ", PALETTE.memory)
+            (" Top RAM processes ", palette().memory)
         };
         let inner = draw_panel(frame, area, title, color);
         if processes.is_empty() {
             frame.render_widget(
-                Paragraph::new("Sampling processes…").fg(PALETTE.muted),
+                Paragraph::new("Sampling processes…").fg(palette().muted),
                 inner,
             );
             return;
@@ -700,19 +700,19 @@ impl Dashboard {
             .take(rows_visible)
             .map(|process| {
                 Row::new([
-                    Cell::from(process.pid.to_string()).fg(PALETTE.muted),
+                    Cell::from(process.pid.to_string()).fg(palette().muted),
                     Cell::from(format!("{:.1}", process.cpu_percent)).fg(if cpu {
                         color
                     } else {
-                        PALETTE.text
+                        palette().text
                     }),
                     Cell::from(bytes(process.memory_bytes)).fg(if cpu {
-                        PALETTE.text
+                        palette().text
                     } else {
                         color
                     }),
-                    Cell::from(format!("{:.1}", process.memory_percent)).fg(PALETTE.text),
-                    Cell::from(process.name.as_str()).fg(PALETTE.text),
+                    Cell::from(format!("{:.1}", process.memory_percent)).fg(palette().text),
+                    Cell::from(process.name.as_str()).fg(palette().text),
                 ])
             });
 
@@ -725,8 +725,8 @@ impl Dashboard {
         ];
         let header = Row::new(["PID", "CPU%", "RSS", "RAM%", "PROCESS"]).style(
             Style::default()
-                .fg(PALETTE.text)
-                .bg(PALETTE.track)
+                .fg(palette().text)
+                .bg(palette().track)
                 .add_modifier(Modifier::BOLD),
         );
         frame.render_widget(
@@ -744,7 +744,7 @@ fn draw_panel(
 ) -> Rect {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(PALETTE.border))
+        .border_style(Style::default().fg(palette().border))
         .title_style(Style::default().fg(accent).bold())
         .title(title);
     let inner = block.inner(area);
@@ -758,9 +758,9 @@ fn draw_meter(frame: &mut Frame, area: Rect, percent: Option<f64>, label: String
             percent,
             label: &label,
             accent,
-            track: PALETTE.track,
-            text: PALETTE.text,
-            ink: PALETTE.background,
+            track: palette().track,
+            text: palette().text,
+            ink: palette().background,
             use_color: *USE_COLOR,
         },
         area,
@@ -776,10 +776,10 @@ fn thread_bar(percent: f64, width: usize) -> [Span<'static>; 3] {
     let empty = if *USE_COLOR { "▮" } else { "▯" };
     [
         Span::raw(" "),
-        Span::styled("▮".repeat(filled), Style::default().fg(PALETTE.cpu)),
+        Span::styled("▮".repeat(filled), Style::default().fg(palette().cpu)),
         Span::styled(
             empty.repeat(width - filled),
-            Style::default().fg(PALETTE.segment_track),
+            Style::default().fg(palette().segment_track),
         ),
     ]
 }
@@ -819,7 +819,7 @@ fn draw_inline_history<T: Clone + Default>(
                 .unwrap_or(" ")
         })
         .collect();
-    draw_history_line(frame, area, label, Span::raw(bars).fg(PALETTE.cpu));
+    draw_history_line(frame, area, label, Span::raw(bars).fg(palette().cpu));
 }
 
 fn draw_gpu_history(frame: &mut Frame, area: Rect, history: &RingBuffer<Option<f64>>) {
@@ -857,17 +857,17 @@ fn draw_gpu_history(frame: &mut Frame, area: Rect, history: &RingBuffer<Option<f
                 .collect();
             Line::from(vec![
                 Span::raw(indent.as_str()),
-                Span::raw(bars).fg(PALETTE.cpu),
+                Span::raw(bars).fg(palette().cpu),
             ])
         })
         .collect();
     let mut baseline = vec![
-        Span::raw(LABEL).fg(PALETTE.muted),
-        Span::raw(HISTORY_LEVELS[0].repeat(padding)).fg(PALETTE.segment_track),
+        Span::raw(LABEL).fg(palette().muted),
+        Span::raw(HISTORY_LEVELS[0].repeat(padding)).fg(palette().segment_track),
     ];
     baseline.extend(heights.iter().map(|height| match height {
-        Some(dots) => Span::raw(HISTORY_LEVELS[(*dots).min(dots_per_cell) - 1]).fg(PALETTE.cpu),
-        None => Span::raw(HISTORY_LEVELS[0]).fg(PALETTE.segment_track),
+        Some(dots) => Span::raw(HISTORY_LEVELS[(*dots).min(dots_per_cell) - 1]).fg(palette().cpu),
+        None => Span::raw(HISTORY_LEVELS[0]).fg(palette().segment_track),
     }));
     rows.push(Line::from(baseline));
     frame.render_widget(Paragraph::new(rows), area);
@@ -880,7 +880,7 @@ fn history_glyph(load: f64) -> &'static str {
 
 fn draw_history_line(frame: &mut Frame, area: Rect, label: &str, bars: Span<'_>) {
     frame.render_widget(
-        Line::from(vec![Span::raw(label).fg(PALETTE.muted), bars]),
+        Line::from(vec![Span::raw(label).fg(palette().muted), bars]),
         area,
     );
 }
@@ -1009,18 +1009,18 @@ mod tests {
         let submitter: String = (1..23).map(|x| buffer[(x, 9)].symbol()).collect();
         assert_eq!(submitter, "Last GPU submit PID 42");
         assert_eq!(buffer[(27, 10)].symbol(), "⣿");
-        assert_eq!(buffer[(28, 14)].fg, PALETTE.segment_track);
+        assert_eq!(buffer[(28, 14)].fg, palette().segment_track);
         assert_eq!(buffer[(29, 11)].symbol(), " ");
         assert_eq!(buffer[(29, 12)].symbol(), "⣤");
         assert_eq!(buffer[(30, 13)].symbol(), " ");
-        assert_eq!(buffer[(30, 14)].fg, PALETTE.cpu);
+        assert_eq!(buffer[(30, 14)].fg, palette().cpu);
 
         dashboard.radeon_history.push(None);
         terminal.draw(|frame| render(&dashboard, frame)).unwrap();
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(28, 12)].symbol(), "⣤");
-        assert_eq!(buffer[(29, 14)].fg, PALETTE.cpu);
-        assert_eq!(buffer[(30, 14)].fg, PALETTE.segment_track);
+        assert_eq!(buffer[(29, 14)].fg, palette().cpu);
+        assert_eq!(buffer[(30, 14)].fg, palette().segment_track);
     }
 
     #[test]

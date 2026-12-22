@@ -1,5 +1,5 @@
 use crate::telemetry::types::SystemSnapshot;
-use crate::tui::{dashboard::Dashboard, theme::PALETTE};
+use crate::tui::{dashboard::Dashboard, theme::palette};
 use arc_swap::ArcSwap;
 use ratatui::{
     layout::Rect,
@@ -67,7 +67,7 @@ impl App {
                     "q / Esc  Quit\n↑ / ↓    Scroll both process rankings\nPgUp/Dn  First / last rows\nr        Reset chart history\nh        Close help",
                 )
                 .block(Block::bordered().title(" Keyboard shortcuts "))
-                .style(Style::default().fg(PALETTE.text).bg(PALETTE.background))
+                .style(Style::default().fg(palette().text).bg(palette().background))
                 .wrap(Wrap { trim: false }),
                 popup,
             );

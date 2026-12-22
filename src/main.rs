@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use crate::app::App;
 use crate::telemetry::{powermetrics::PowerMetricsReader, TelemetryEngine};
+use crate::tui::theme::Theme;
 
 #[derive(Parser, Debug)]
 #[command(name = "macmon", version, about = "Native macOS Resource Monitor TUI")]
@@ -59,9 +60,11 @@ fn main() -> Result<()> {
 
 fn run_app<B: ratatui::backend::Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<()> {
     let mut redraw = true;
+    let mut theme = Theme::new();
     loop {
         let changed = app.poll_snapshot();
-        if redraw || changed {
+        let theme_changed = theme.refresh();
+        if redraw || changed || theme_changed {
             terminal.draw(|frame| app.render(frame))?;
         }
         redraw = false;
